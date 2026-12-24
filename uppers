@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""
+uppers - `up`, jacked into the mainframe.
+
+Under the hood this runs the real `up` (/usr/local/bin/up) completely unchanged:
+same apt + Flatpak steps, same order, same flags, same ending. All uppers adds
+is the show: digital rain, a live stage tracker (read straight from the process
+tree, so it always shows what up is really doing), and up's real output
+"decrypting" in a panel. Edit `up` and uppers follows automatically.
+
+  uppers          run the real update with the full light show
+  uppers --demo   the light show with a fake update (changes nothing)
+  uppers --plain  just run up
+  uppers --no-fullscreen   keep the window its current size
+
+The terminal window goes full screen for the show and returns to normal after.
+If the updates need a restart (/var/run/reboot-required), it offers one at the end.
+
+Falls back to plain `up` on its own when not on a terminal or when run as root.
+Full output of every run is saved to ~/.cache/uppers/last.log.
+"""
+import atexit
+import collections
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+UP = '/usr/local/bin/up'
+LOG_DIR = os.path.expanduser('~/.cache/uppers')
+LOG = os.path.join(LOG_DIR, 'last.log')
+FPS = 24
+
+GLYPHS = [chr(c) for c in range(0xFF66, 0xFF9E)] + list('0123456789:.=*+-<>|Z')
+HEAD, TRAIL = 231, [157, 46, 46, 40, 40, 34, 34, 28, 28, 22, 22, 22]
+PANEL_BG = 16
+SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+# (text that appears in the running command line, label, plain-English command, weight)
+STAGES = [
+    ('apt-get update',             'SYNC MIRROR MANIFESTS',  'apt update',         2),
+    ('apt-get upgrade',            'INJECT SYSTEM PATCHES',  'apt upgrade',        6),
+    ('apt-get autoremove',         'PURGE ORPHAN PACKAGES',  'apt autoremove',     1),
+    ('apt-get clean',              'SHRED PACKAGE CACHE',    'apt clean',          .4),
+    ('flatpak update --system',    'REWRITE SYSTEM FLATPAKS', 'flatpak update',    3),
+    ('flatpak uninstall --system', 'DROP DEAD RUNTIMES',     'flatpak prune',      .5),
+    ('flatpak update --user',      'REWRITE USER FLATPAKS',  'flatpak --user',     2),
+    ('flatpak uninstall --user',   'DROP DEAD USER RUNTIMES', 'flatpak --user prune', .5),
+]
+TOTAL_W = sum(s[3] for s in STAGES)
+
+TITLE_FONT = {
+    'U': ['█  █', '█  █', '█▄▄█'],
+    'P': ['█▀▀█', '█▀▀▀', '█   '],
+    'E': ['█▀▀▀', '█▀▀ ', '█▄▄▄'],
+    'R': ['█▀▀█', '█▀█▀', '█ ▀▄'],
+    'S': ['█▀▀▀', '▀▀▀█', '▄▄▄█'],
+}
+TITLE = [' '.join(TITLE_FONT[c][r] for c in 'UPPERS') for r in range(3)]
+
+ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]')
+BANNER_FALLBACK = "YOU'VE BEEN HACKED!!! I MEAN PATCHED... YA, DEFINITELY PATCHED..."
+
+
+def clean(text):
+    text = ANSI.sub('', text).expandtabs(4)
+    return ''.join(c if (c.isprintable() and ord(c) < 0x2E80) else '?' for c in text)
+
+
+def fmt_t(sec):
+    sec = int(sec)
+    return f'{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}'
+
+
+def fmt_bytes(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}'
+        n /= 1024
+
+
+# --------------------------------------------------------------------------- state
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines = collections.deque(maxlen=400)   # (text, born)
+        self.partial = None                          # (text, born) for \r progress lines
+        self.stage = -1
+        self.stage_t0 = time.time()
+        self.t0 = time.time()
+        self.done = False
+        self.rc = None
+        self.rx = 0
+        self.pkgs = self.mirrors = self.purged = 0
+        self.last_pkg = '-'
+        self.banner = None
+
+    def feed(self, text, newline):
+        text = clean(text)
+        with self.lock:
+            if newline:
+                if text.strip():
+                    self._commit(text)
+                elif self.partial:
+                    self._commit(self.partial[0])
+                self.partial = None
+            elif text.strip():
+                self.partial = (text, self.partial[1] if self.partial else time.time())
+
+    def _commit(self, text):
+        self.lines.append((text, time.time()))
+        s = text.strip()
+        if m := re.match(r'Setting up (\S+?)(:\S+)? ', s):
+            self.pkgs += 1
+            self.last_pkg = m.group(1)
+        elif re.match(r'(Hit|Get|Ign):', s):
+            self.mirrors += 1
+        elif m := re.match(r'Removing (\S+?)(:\S+)? ', s):
+            self.purged += 1
+            self.last_pkg = m.group(1)
+        if 'HACKED' in s:
+            self.banner = s
+
+
+def reader(proc, st, logf):
+    buf = b''
+    fd = proc.stdout.fileno()
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        logf.write(chunk)
+        logf.flush()
+        st.rx += len(chunk)
+        buf += chunk
+        while (m := re.search(rb'[\r\n]', buf)):
+            seg, sep, buf = buf[:m.start()], buf[m.start():m.end()], buf[m.end():]
+            st.feed(seg.decode('utf-8', 'replace'), sep == b'\n')
+    if buf:
+        st.feed(buf.decode('utf-8', 'replace'), True)
+
+
+def descendant_cmdlines(root):
+    kids = collections.defaultdict(list)
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f'/proc/{p}/stat', 'rb') as f:
+                s = f.read()
+            kids[int(s[s.rfind(b')') + 2:].split()[1])].append(int(p))
+        except (OSError, ValueError, IndexError):
+            pass
+    out, stack = [], [root]
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            stack.append(c)
+            try:
+                with open(f'/proc/{c}/cmdline', 'rb') as f:
+                    out.append(f.read().replace(b'\0', b' ').decode('utf-8', 'replace'))
+            except OSError:
+                pass
+    return out
+
+
+def watcher(proc, st):
+    """Figure out which step of up is running by looking at its child processes."""
+    while proc.poll() is None:
+        cmds = descendant_cmdlines(proc.pid)
+        active = -1
+        for i, (key, *_rest) in enumerate(STAGES):
+            if any(key in c for c in cmds):
+                active = i
+        if active > st.stage:
+            st.stage, st.stage_t0 = active, time.time()
+        time.sleep(0.2)
+
+
+def sudo_keepalive(st):
+    while not st.done:
+        time.sleep(45)
+        subprocess.run(['sudo', '-n', '-v'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# --------------------------------------------------------------------------- rain
+
+class Rain:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.glyph = [[random.choice(GLYPHS) for _ in range(h)] for _ in range(w)]
+        self.drops = [[] for _ in range(w)]
+        for x in range(w):
+            if random.random() < 0.7:
+                self.drops[x].append(self.new(-random.randint(0, h * 2)))
+
+    def new(self, y=0):
+        return [float(y), random.uniform(0.3, 1.1), random.randint(6, max(8, self.h * 2 // 3))]
+
+    def step(self):
+        for x, ds in enumerate(self.drops):
+            for d in ds:
+                d[0] += d[1]
+            ds[:] = [d for d in ds if d[0] - d[2] < self.h]
+            if (not ds or ds[-1][0] - ds[-1][2] > 3) and random.random() < 0.03:
+                ds.append(self.new())
+        for _ in range(max(1, self.w * self.h // 40)):
+            self.glyph[random.randrange(self.w)][random.randrange(self.h)] = random.choice(GLYPHS)
+
+    def paint(self, grid):
+        n = len(TRAIL)
+        for x, ds in enumerate(self.drops):
+            col = self.glyph[x]
+            for d in ds:
+                head, length = int(d[0]), d[2]
+                for k in range(length):
+                    y = head - k
+                    if 0 <= y < self.h:
+                        if k == 0:
+                            grid[y][x] = (col[y], HEAD, None, True)
+                        else:
+                            grid[y][x] = (col[y], TRAIL[min(n - 1, k * n // length)], None, False)
+
+
+# --------------------------------------------------------------------------- screen
+
+def sgr(fg, bg, bold):
+    s = '\x1b[0'
+    if bold:
+        s += ';1'
+    if fg is not None:
+        s += f';38;5;{fg}'
+    if bg is not None:
+        s += f';48;5;{bg}'
+    return s + 'm'
+
+
+BLANK = (' ', None, None, False)
+
+
+class Screen:
+    def __init__(self):
+        self.resize()
+
+    def resize(self):
+        self.w, self.h = shutil.get_terminal_size((80, 24))
+        self.prev = [[None] * self.w for _ in range(self.h)]
+        self.rain = Rain(self.w, self.h)
+        sys.stdout.write('\x1b[0m\x1b[2J')
+
+    def blank(self):
+        return [[BLANK] * self.w for _ in range(self.h)]
+
+    def flush(self, grid):
+        out, cur, pos = [], None, None
+        for y in range(self.h):
+            row, prow = grid[y], self.prev[y]
+            for x in range(self.w):
+                c = row[x]
+                if c == prow[x]:
+                    continue
+                if pos != (y, x):
+                    out.append(f'\x1b[{y + 1};{x + 1}H')
+                if c[1:] != cur:
+                    cur = c[1:]
+                    out.append(sgr(*cur))
+                out.append(c[0])
+                pos = (y, x + 1)
+                prow[x] = c
+        if out:
+            sys.stdout.write(''.join(out))
+            sys.stdout.flush()
+
+
+def put(grid, x, y, text, fg=46, bg=PANEL_BG, bold=False):
+    if not 0 <= y < len(grid):
+        return
+    row = grid[y]
+    for i, ch in enumerate(text):
+        if 0 <= x + i < len(row):
+            row[x + i] = (ch, fg, bg, bold)
+
+
+def scramble(text, born, now, rate=260):
+    """Text that 'decrypts' left to right after it arrives."""
+    shown = int((now - born) * rate)
+    if shown >= len(text):
+        return text
+    return text[:shown] + ''.join(random.choice(GLYPHS) if c != ' ' else ' ' for c in text[shown:])
+
+
+def draw_panel(grid, w, h, st, now, frame, finale=None):
+    pw = min(w - 4, 86)
+    if pw < 40 or h < 16:
+        return
+    px = (w - pw) // 2
+    inner = pw - 4
+    rows = []  # each row: list of (text, fg, bold)
+
+    def row(*segs):
+        rows.append(list(segs))
+
+    def center(text, fg, bold=False):
+        pad = max(0, (inner - len(text)) // 2)
+        row((' ' * pad + text, fg, bold))
+
+    show_title = h >= 30
+    if show_title:
+        for r in TITLE:
+            t = ''.join(random.choice(GLYPHS) if (c != ' ' and random.random() < 0.015) else c for c in r)
+            center(t, 46, True)
+        center(f'// patch daemon // operator {USER}@{HOST} // {KERNEL} //', 28)
+        row(('', 46, False))
+
+    with st.lock:
+        lines = list(st.lines)
+        partial = st.partial
+        stage = st.stage
+        stage_t0 = st.stage_t0
+        done, rc = st.done, st.rc
+
+    elapsed = (st.end if done else now) - st.t0
+    spin = SPIN[frame % len(SPIN)]
+    link = '● SECURE' if (frame // 12) % 2 else '○ SECURE'
+    row(('UPLINK ', 28, False), (link, 46, True), (f'   T+{fmt_t(elapsed)}', 40, False),
+        (f'   RX {fmt_bytes(st.rx):>9}', 40, False), (f'   {spin if not done else "■"}', 157, True))
+    rows.append('sep')
+
+    for i, (_key, label, cmd, _wt) in enumerate(STAGES):
+        dots = '.' * max(2, inner - 17 - len(label) - len(cmd))
+        if done and rc == 0 or i < stage:
+            row((' [', 28, False), ('OK', 46, True), ('] ', 28, False), (label, 40, False),
+                (f' {dots} ', 22, False), (cmd, 34, False), ('         ', 22, False))
+        elif i == stage and not done:
+            blink = (frame // 6) % 2
+            row((' [', 28, False), (spin * 2, 231, True), ('] ', 28, False), (label, 231 if blink else 157, True),
+                (f' {dots} ', 28, False), (cmd, 46, True), (f'  {fmt_t(now - stage_t0)[3:]:>7}', 157, False))
+        elif done and i == stage and rc != 0:
+            row((' [', 52, False), ('!!', 196, True), ('] ', 52, False), (label, 196, True),
+                (f' {dots} ', 52, False), (cmd, 160, False), ('         ', 22, False))
+        else:
+            row((' [  ] ', 22, False), (label, 22, False), (f' {dots} ', 22, False), (cmd, 22, False),
+                ('         ', 22, False))
+    rows.append('sep')
+
+    # progress: finished stages + an asymptotic crawl through the current one
+    if done and rc == 0:
+        prog = 1.0
+    else:
+        prog = sum(s[3] for s in STAGES[:max(stage, 0)])
+        if stage >= 0:
+            prog += STAGES[stage][3] * 0.95 * (1 - 2.718 ** (-(now - stage_t0) / 25))
+        prog /= TOTAL_W
+    st.shown_prog += (prog - st.shown_prog) * 0.15
+    bw = inner - 10
+    fill = st.shown_prog * bw
+    full = int(fill)
+    bar = '█' * full + ('▓' if full < bw else '') + '░' * max(0, bw - full - 1)
+    row((' ', 46, False), (bar[:full], 46, True), (bar[full:full + 1], 157, True), (bar[full + 1:], 22, False),
+        (f' {st.shown_prog * 100:5.1f}%', 231, True))
+    last = st.last_pkg[:max(4, inner - 54)]
+    row((' PATCHED ', 28, False), (f'{st.pkgs:03d}', 46, True), ('  PURGED ', 28, False), (f'{st.purged:03d}', 46, True),
+        ('  MIRRORS ', 28, False), (f'{st.mirrors:03d}', 46, True), ('  LAST » ', 28, False), (last, 157, True))
+    rows.append(('sep', ' INTERCEPTED STREAM '))
+
+    n_log = max(3, min(14, h - len(rows) - 4))
+    tail = lines[-n_log:] + ([partial] if partial else [])
+    tail = tail[-n_log:]
+    for i, (text, born) in enumerate(tail):
+        age = len(tail) - 1 - i
+        fg = 231 if age == 0 else 46 if age < 3 else 34 if age < 7 else 28
+        if re.search(r'\b(E:|ERROR|error|failed)\b', text):
+            fg = 196
+        t = scramble(text[:inner - 2], born, now)
+        row(('» ' if age == 0 else '  ', 46, True), (t, fg, age == 0))
+    for _ in range(n_log - len(tail)):
+        row(('', 22, False))
+
+    if finale:
+        rows.append('sep')
+        txt, fg = finale
+        if (frame // 4) % 2:
+            center(txt, fg, True)
+        else:
+            center(scramble(txt, now, now + 0.02), fg, True)
+
+    ph = len(rows) + 2
+    py = max(0, (h - ph) // 2)
+    hexs = ''.join(random.choice('0123456789ABCDEF') for _ in range(8))
+    top = '╔' + '═' * (pw - 2) + '╗'
+    put(grid, px, py, top, 34)
+    put(grid, px + 3, py, '[ U P P E R S ]', 46, bold=True)
+    for i, r in enumerate(rows):
+        y = py + 1 + i
+        put(grid, px, y, '║' + ' ' * (pw - 2) + '║', 34)
+        if r == 'sep' or (isinstance(r, tuple) and r[0] == 'sep'):
+            put(grid, px, y, '╟' + '─' * (pw - 2) + '╢', 22)
+            if isinstance(r, tuple):
+                put(grid, px + 3, y, f'[{r[1]}]', 40, bold=True)
+            continue
+        x = px + 2
+        for text, fg, bold in r:
+            text = text[:max(0, px + pw - 2 - x)]
+            put(grid, x, y, text, fg, bold=bold)
+            x += len(text)
+    put(grid, px, py + ph - 1, '╚' + '═' * (pw - 2) + '╝', 34)
+    put(grid, px + pw - 16, py + ph - 1, f'[ 0x{hexs} ]', 28)
+
+
+# --------------------------------------------------------------------------- main
+
+def typeline(text, color='38;5;40', delay=0.008, end='\n'):
+    sys.stdout.write(f'\x1b[{color}m')
+    for ch in text:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(delay)
+    sys.stdout.write('\x1b[0m' + end)
+    sys.stdout.flush()
+
+
+def distro():
+    try:
+        for line in open('/etc/os-release'):
+            if line.startswith('PRETTY_NAME='):
+                return line.split('=', 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return 'linux'
+
+
+USER = os.environ.get('USER', 'operator')
+HOST = socket.gethostname()
+KERNEL = os.uname().release
+
+
+def demo_cmd():
+    """A fake up: same stage names in the process table, fake output, changes nothing."""
+    script = r'''
+stage() { (exec -a "$1" sleep 600) & SP=$!; }
+endstage() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; }
+say() { echo "$1"; sleep "${2:-0.08}"; }
+stage "apt-get update"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do say "Hit:$i http://archive.ubuntu.com/ubuntu noble-updates/main amd64 InRelease" 0.15; done
+say "Get:13 http://packages.linuxmint.com zena InRelease [2,147 B]"
+say "Fetched 412 kB in 2s (206 kB/s)"; say "Reading package lists..." 0.6; endstage
+stage "apt-get upgrade"
+say "Reading package lists..."; say "Building dependency tree..."; say "Calculating upgrade..." 0.8
+for p in firefox libssl3t64 openssl linux-firmware mesa-va-drivers python3-urllib3 tzdata vim-common; do
+  say "Get:1 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 $p amd64 [1,024 kB]" 0.2; done
+for p in firefox libssl3t64 openssl linux-firmware mesa-va-drivers python3-urllib3 tzdata vim-common; do
+  say "Preparing to unpack .../$p.deb ..." 0.1; say "Unpacking $p (1.2.3-0ubuntu1) over (1.2.2) ..." 0.25; done
+for p in firefox libssl3t64 openssl linux-firmware mesa-va-drivers python3-urllib3 tzdata vim-common; do
+  say "Setting up $p (1.2.3-0ubuntu1) ..." 0.3; done
+say "Processing triggers for man-db (2.12.0-4build2) ..." 0.5; endstage
+stage "apt-get autoremove"
+say "Removing linux-headers-6.8.0-150 (6.8.0-150.160) ..." 0.6; say "Removing linux-image-6.8.0-150-generic ..." 0.6; endstage
+stage "apt-get clean"; sleep 0.5; endstage
+stage "flatpak update --system"
+say "Looking for updates..." 1
+printf 'Updating 1/2... 12%%\rUpdating 1/2... 48%%\r'; sleep 0.6; printf 'Updating 1/2... 100%%\n'
+printf 'Updating 2/2... 33%%\r'; sleep 0.6; printf 'Updating 2/2... 100%%\n'
+say "Updates complete." 0.5; endstage
+stage "flatpak uninstall --system"; say "Nothing unused to uninstall" 0.6; endstage
+stage "flatpak update --user"; say "Nothing to do." 0.8; endstage
+stage "flatpak uninstall --user"; say "Nothing unused to uninstall" 0.6; endstage
+printf '\n\033[1;38;5;46mYOU'"'"'VE BEEN HACKED!!! I MEAN PATCHED... YA, DEFINITELY PATCHED...\033[0m\n\n'
+'''
+    return ['bash', '-c', script]
+
+
+REBOOT_FLAG = '/var/run/reboot-required'
+
+
+def read_key(timeout=None):
+    """One keypress without Enter (None on timeout)."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ECHO | termios.ICANON)
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+        termios.tcflush(fd, termios.TCIFLUSH)
+        r, _, _ = select.select([fd], [], [], timeout)
+        return os.read(fd, 32).decode('utf-8', 'replace') if r else None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def offer_reboot(demo):
+    """If the updates need a restart to take effect, offer one."""
+    if demo:
+        pkgs = ['linux-image-6.8.0-999-generic', 'libc6 (demo)']
+    elif os.path.exists(REBOOT_FLAG):
+        try:
+            pkgs = sorted(set(open(REBOOT_FLAG + '.pkgs').read().split()))
+        except OSError:
+            pkgs = []
+    else:
+        return
+    typeline('  ▲ KERNEL-LEVEL PATCHES STAGED // a restart is needed to load them', '1;38;5;214', delay=0.006)
+    for p in pkgs[:8]:
+        typeline(f'      » {p}', '38;5;178', delay=0.003)
+    if len(pkgs) > 8:
+        typeline(f'      » ...and {len(pkgs) - 8} more', '38;5;178', delay=0.003)
+    sys.stdout.write('\n\x1b[1;38;5;46m  reboot now? [y/N] > \x1b[0m')
+    sys.stdout.flush()
+    key = read_key()
+    if not key or key.lower() != 'y':
+        print('n')
+        typeline('  standing by. reboot whenever you like (or just run uppers again later).\n', '38;5;40')
+        return
+    print('y\n')
+    for n in range(5, 0, -1):
+        sys.stdout.write(f'\r\x1b[1;38;5;196m  REBOOTING IN {n} // press any key to abort \x1b[0m')
+        sys.stdout.flush()
+        if read_key(1) is not None:
+            print()
+            typeline('  reboot aborted. standing by.\n', '38;5;40')
+            return
+    print()
+    if demo:
+        typeline('  [demo] this is where the machine would go down. it will not. :)\n', '1;38;5;157')
+        return
+    typeline('  going dark. see you on the other side...', '1;38;5;46')
+    if subprocess.run(['systemctl', 'reboot']).returncode != 0:
+        subprocess.run(['sudo', 'reboot'])
+
+
+class Fullscreen:
+    """Make the terminal window full screen for the show, then put it back.
+    X11 only (wmctrl); only touches the window if it is really a terminal and
+    only undoes what it did. Skipped over SSH or with --no-fullscreen."""
+    TERMS = ('terminal', 'tilix', 'kitty', 'alacritty', 'konsole', 'xterm', 'terminator', 'wezterm')
+
+    def __init__(self):
+        self.win = None
+
+    @staticmethod
+    def _out(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+
+    def enter(self):
+        if not os.environ.get('DISPLAY') or os.environ.get('SSH_CONNECTION') or not shutil.which('wmctrl'):
+            return
+        m = re.search(r'(0x[0-9a-fA-F]+)', self._out('xprop', '-root', '_NET_ACTIVE_WINDOW'))
+        if not m or int(m.group(1), 16) == 0:
+            return
+        win = m.group(1)
+        props = self._out('xprop', '-id', win, 'WM_CLASS', '_NET_WM_STATE')
+        wm_class = props.split('\n')[0].lower()
+        if not any(t in wm_class for t in self.TERMS) or '_NET_WM_STATE_FULLSCREEN' in props:
+            return
+        self._out('wmctrl', '-i', '-r', win, '-b', 'add,fullscreen')
+        self.win = win
+        time.sleep(0.25)  # let the window finish resizing
+
+    def leave(self):
+        if self.win:
+            self._out('wmctrl', '-i', '-r', self.win, '-b', 'remove,fullscreen')
+            self.win = None
+            time.sleep(0.25)
+
+
+def main():
+    args = sys.argv[1:]
+    demo = '--demo' in args
+    utf8 = 'utf' in (sys.stdout.encoding or '').lower()
+    if '--plain' in args or not sys.stdout.isatty() or not sys.stdin.isatty() or not utf8 or (os.geteuid() == 0 and not demo):
+        os.execv(UP, [UP])
+    if args and args[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0
+
+    fullscreen = Fullscreen()
+    atexit.register(fullscreen.leave)
+    if '--no-fullscreen' not in args:
+        fullscreen.enter()
+
+    # ---- boot sequence (normal screen) ----
+    print()
+    boot = [
+        f'[ 0.000000] uppers: kernel handshake ({KERNEL}) ......... ok',
+        '[ 0.004211] uppers: loading neural net ..... (it is apt) ... ok',
+        f'[ 0.013370] uppers: target acquired: {HOST} // {distro()}',
+    ]
+    for b in boot:
+        typeline(b, delay=0.006)
+    if demo:
+        typeline('[ 0.031337] uppers: DEMO MODE // simulation only, nothing will be touched', '38;5;157')
+    else:
+        typeline('[ 0.031337] uppers: privilege escalation required', '38;5;157')
+        if subprocess.run(['sudo', '-v', '-p', '\x1b[1;38;5;46m[ 0.042000] uppers: root passphrase for %u > \x1b[0m']).returncode:
+            typeline('[ 0.066600] uppers: ACCESS DENIED. uplink severed.', '1;38;5;196')
+            return 1
+    typeline('[ 0.069420] uppers: ACCESS GRANTED. jacking in...', '1;38;5;46')
+    time.sleep(0.5)
+
+    # ---- launch the real thing ----
+    os.makedirs(LOG_DIR, exist_ok=True)
+    logf = open(LOG, 'wb')
+    st = State()
+    st.shown_prog = 0.0
+    st.end = None
+    proc = subprocess.Popen(demo_cmd() if demo else [UP], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for fn, a in ((reader, (proc, st, logf)), (watcher, (proc, st))) + (() if demo else ((sudo_keepalive, (st,)),)):
+        threading.Thread(target=fn, args=a, daemon=True).start()
+
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd)
+    new_tty = termios.tcgetattr(fd)
+    new_tty[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(fd, termios.TCSADRAIN, new_tty)
+    sys.stdout.write('\x1b[?1049h\x1b[?25l\x1b[?7l')
+    resized = [False]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+    interrupted = False
+    scr = Screen()
+    try:
+        frame, finale_until = 0, None
+        while True:
+            now = time.time()
+            if resized[0]:
+                resized[0] = False
+                scr.resize()
+            if not st.done and proc.poll() is not None:
+                time.sleep(0.2)  # let the reader drain the last lines
+                st.rc, st.done, st.end = proc.returncode, True, time.time()
+                finale_until = now + 2.2
+            scr.rain.step()
+            grid = scr.blank()
+            scr.rain.paint(grid)
+            finale = None
+            if st.done:
+                finale = ('■ ■ ■  PATCH SEQUENCE COMPLETE  ■ ■ ■', 46) if st.rc == 0 else \
+                         (f'■ ■ ■  SYSTEM FAILURE // EXIT {st.rc}  ■ ■ ■', 196)
+            draw_panel(grid, scr.w, scr.h, st, now, frame, finale)
+            scr.flush(grid)
+            if finale_until and now > finale_until:
+                break
+            frame += 1
+            time.sleep(max(0.0, 1 / FPS - (time.time() - now)))
+    except KeyboardInterrupt:
+        interrupted = True
+        try:
+            proc.wait(timeout=30)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            proc.kill()
+    finally:
+        st.done = True
+        sys.stdout.write('\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l')
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        logf.close()
+        fullscreen.leave()
+
+    # ---- debrief (normal screen) ----
+    rc = proc.returncode if proc.returncode is not None else 130
+    if interrupted:
+        typeline(f'\n[ ABORT ] uplink severed by operator (exit {rc}). log: {LOG}', '1;38;5;196')
+        return rc or 130
+    runtime = fmt_t((st.end or time.time()) - st.t0)
+    print()
+    box = [
+        ('SESSION REPORT', '1;38;5;46'),
+        (f'runtime   {runtime}', '38;5;40'),
+        (f'patched   {st.pkgs} package(s)   purged {st.purged}   mirrors {st.mirrors}', '38;5;40'),
+        (f'traffic   {fmt_bytes(st.rx)} of intercepted output', '38;5;40'),
+        (f'log       {LOG.replace(os.path.expanduser("~"), "~")}', '38;5;28'),
+    ]
+    for i, (t, c) in enumerate(box):
+        typeline(('  ┌─ ' if i == 0 else '  │ ') + t, c, delay=0.004)
+    typeline('  └' + '─' * 44, '38;5;22', delay=0.001)
+
+    if rc != 0:
+        typeline(f'\n  SYSTEM FAILURE: up exited with code {rc}. last transmissions:\n', '1;38;5;196')
+        with st.lock:
+            for text, _ in list(st.lines)[-25:]:
+                print(f'\x1b[38;5;203m    {text}\x1b[0m')
+        print()
+        offer_reboot(demo)
+        return rc
+
+    # up's own ending, decrypted
+    banner = st.banner or BANNER_FALLBACK
+    print()
+    t0 = time.time()
+    while True:
+        out = scramble(banner, t0, time.time(), rate=45)
+        sys.stdout.write(f'\r\x1b[1;38;5;46m{out}\x1b[0m')
+        sys.stdout.flush()
+        if out == banner:
+            break
+        time.sleep(0.03)
+    print('\n')
+    offer_reboot(demo)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

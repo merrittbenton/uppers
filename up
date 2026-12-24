@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# up - update everything: apt packages and Flatpak apps.
+# Runs interactively (type `up`) and daily as root from /etc/cron.daily/up.
+set -euo pipefail
+
+# Run privileged commands directly when already root (cron), otherwise via sudo.
+if [[ $EUID -eq 0 ]]; then SUDO=(); else SUDO=(sudo); fi
+
+# Never stop to ask questions; keep your existing config files when a package
+# ships a new version; wait up to 10 min if Mint's own updater holds the apt lock.
+APT_OPTS=(-y
+    -o DPkg::Lock::Timeout=600
+    -o Dpkg::Options::=--force-confdef
+    -o Dpkg::Options::=--force-confold)
+
+# --- APT (system .deb packages) ---
+"${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update -o DPkg::Lock::Timeout=600
+"${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get upgrade "${APT_OPTS[@]}"
+"${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get autoremove "${APT_OPTS[@]}"
+"${SUDO[@]}" apt-get clean
+
+# --- Flatpak (apps like Discord installed from Software Manager as Flatpaks) ---
+if command -v flatpak >/dev/null 2>&1; then
+    # Running as root drops XDG_DATA_DIRS, which makes flatpak print a harmless
+    # "not in the search path" warning; pass the normal paths through to avoid it.
+    sys_flatpak() {
+        "${SUDO[@]}" env XDG_DATA_DIRS="/var/lib/flatpak/exports/share:/usr/local/share:/usr/share" flatpak "$@"
+    }
+    sys_flatpak update --system -y --noninteractive
+    sys_flatpak uninstall --system --unused -y --noninteractive
+
+    # Per-user Flatpaks only make sense when you run it yourself, not as root.
+    if [[ $EUID -ne 0 ]]; then
+        flatpak update --user -y --noninteractive
+        flatpak uninstall --user --unused -y --noninteractive
+    fi
+fi
+
+printf '\n\033[1;38;5;46mYOU'"'"'VE BEEN HACKED!!! I MEAN PATCHED... YA, DEFINITELY PATCHED...\033[0m\n\n'
