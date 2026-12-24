@@ -32,3 +32,7 @@ uppers --plain          # just run up
 ```
 
 When it's not on a terminal, or run as root, `uppers` quietly runs plain `up`. The full output of the last run is saved to `~/.cache/uppers/last.log`.
+
+## License
+
+[MIT](LICENSE). Use it, change it, share it.
