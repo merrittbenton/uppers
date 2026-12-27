@@ -15,9 +15,18 @@ APT_OPTS=(-y
 
 # --- APT (system .deb packages) ---
 "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update -o DPkg::Lock::Timeout=600
-"${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get upgrade "${APT_OPTS[@]}"
+"${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs "${APT_OPTS[@]}"
 "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get autoremove "${APT_OPTS[@]}"
 "${SUDO[@]}" apt-get clean
+
+# A new kernel only takes effect after a restart. Nothing on this system flags that,
+# so set the standard flag that `uppers` checks. It clears itself at the next boot.
+newest_kernel=$(basename -a /boot/vmlinuz-*-generic | sed 's/^vmlinuz-//' | sort -V | tail -n 1)
+if [[ -n $newest_kernel && $newest_kernel != "$(uname -r)" ]]; then
+    echo "*** System restart required ***" | "${SUDO[@]}" tee /run/reboot-required >/dev/null
+    echo "linux-image-$newest_kernel" | "${SUDO[@]}" tee -a /run/reboot-required.pkgs >/dev/null
+    echo "New kernel $newest_kernel is installed. Restart when convenient to use it."
+fi
 
 # --- Flatpak (apps like Discord installed from Software Manager as Flatpaks) ---
 if command -v flatpak >/dev/null 2>&1; then
